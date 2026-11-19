@@ -102,20 +102,27 @@ public class UpdateGraphsUtils {
   }
 
   /**
-   * How many times a node needs to be covered by the nodes of the join set before we consider it
-   * covered.
+   * How many nodes of the join set a node needs among its neighbors to be considered covered.
    *
-   * <p>A node's neighbours are the only nodes that can cover it, so a node can never be covered
-   * more than {@code degree} times. Requesting a bigger coverage than that would make the coverage
+   * <p>Nodes of the join set are inserted with a full search, and the other nodes with a cheap
+   * search that starts from their already inserted neighbors. Two inserted neighbors are enough of
+   * a start for that search, and requiring more only moves nodes to the expensive full search: with
+   * a quarter of the degree, as before, a quarter of the merge's comparisons went to the join set
+   * at 100k vectors, for about the same recall. This follows the pivot and follower split of RNSM
+   * (arXiv:2602.17099).
+   *
+   * <p>A node's neighbors are the only nodes that can cover it, so a node can never be covered more
+   * than {@code degree} times. Requesting a bigger coverage than that would make the coverage
    * unsatisfiable, and the node would be forced to join the join set itself. This happens on
    * degenerate graphs (e.g. hub-and-spoke shapes produced by highly duplicated or low dimensional
-   * vectors) where most of the nodes have a degree of 1: without clamping, every leaf ends up in
-   * the join set, and the join set degenerates to the whole graph.
+   * vectors) where most of the nodes have a degree of 1.
    */
   private static int coverage(int degree) {
-    int k = degree < 9 ? 2 : Math.ceilDiv(degree, 4);
-    return Math.min(k, degree);
+    return Math.min(COVERAGE, degree);
   }
+
+  /** See {@link #coverage}. */
+  private static final int COVERAGE = 2;
 
   private static long encode(int value1, int value2) {
     return (((long) -value1) << 32) | (value2 & 0xFFFFFFFFL);

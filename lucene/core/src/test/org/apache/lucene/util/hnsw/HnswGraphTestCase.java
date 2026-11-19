@@ -1444,6 +1444,97 @@ abstract class HnswGraphTestCase<T> extends LuceneTestCase {
   }
 
   /**
+   * Graphs with deletions are joined into the merged graph too, as long as they have few enough of
+   * them, rather than having their vectors inserted from scratch.
+   */
+  public void testMergeJoinsGraphsWithFewDeletions() throws IOException {
+    int[] segmentSizes = {
+      TestUtil.nextInt(random(), 1000, 1500),
+      TestUtil.nextInt(random(), 500, 1000),
+      TestUtil.nextInt(random(), 200, 500),
+      TestUtil.nextInt(random(), 200, 500)
+    };
+    List<T> vectors = randomVectors(Arrays.stream(segmentSizes).sum());
+    // a few deletions in every segment, and too many to join in the last one
+    Set<Integer> deleted = new HashSet<>();
+    int start = 0;
+    for (int s = 0; s < segmentSizes.length; s++) {
+      int pct = s == segmentSizes.length - 1 ? 60 : TestUtil.nextInt(random(), 1, 30);
+      for (int i = 0; i < segmentSizes[s]; i++) {
+        if (random().nextInt(100) < pct) {
+          deleted.add(start + i);
+        }
+      }
+      start += segmentSizes[s];
+    }
+    try (Directory dir = newDirectory()) {
+      buildMergeIndex(dir, vectors, segmentSizes, deleted);
+      try (DirectoryReader reader = DirectoryReader.open(dir)) {
+        FieldInfo fieldInfo =
+            reader.leaves().get(0).reader().getFieldInfos().fieldInfo(MERGE_FIELD);
+        IncrementalHnswGraphMerger merger =
+            new IncrementalHnswGraphMerger(
+                fieldInfo, buildScorerSupplier(vectorValues(vectors)), MERGE_M, MERGE_BEAM_WIDTH);
+        for (LeafReaderContext ctx : reader.leaves()) {
+          CodecReader segment = (CodecReader) ctx.reader();
+          merger.addReader(segment.getVectorReader(), doc -> doc, segment.getLiveDocs());
+        }
+        // all graphs but the last one are reused
+        assertEquals(segmentSizes.length - 1, merger.graphReaders.size());
+
+        MergeResult<T> merged = merge(reader, vectors, TestUtil.nextInt(random(), 0, 4));
+        assertEquals(vectors.size() - deleted.size(), merged.graph.size());
+        assertNoIsolatedNodes(merged.graph);
+        LongAdder rebuildScoreCount = new LongAdder();
+        OnHeapHnswGraph rebuilt =
+            HnswGraphBuilder.create(
+                    new ObservingScorerSupplier(
+                        buildScorerSupplier(vectorValues(merged.vectors)),
+                        _ -> rebuildScoreCount.increment()),
+                    MERGE_M,
+                    MERGE_BEAM_WIDTH,
+                    random().nextLong())
+                .build(merged.vectors.size());
+        assertRecallComparable(
+            new MergeResult<>(rebuilt, merged.vectors, rebuildScoreCount.sum()), merged);
+      }
+    }
+  }
+
+  /**
+   * With deletions in the graphs being joined, the concurrent merge with one worker still builds
+   * the same graph as the serial merge.
+   */
+  public void testConcurrentMergeWithOneWorkerJoinsGraphsWithDeletionsLikeSerialMerge()
+      throws IOException {
+    int[] segmentSizes = {
+      TestUtil.nextInt(random(), 500, 1000),
+      TestUtil.nextInt(random(), 200, 500),
+      TestUtil.nextInt(random(), 50, 200)
+    };
+    List<T> vectors = randomVectors(Arrays.stream(segmentSizes).sum());
+    // deletions in the joined graphs only, so that the base graph is copied the same way
+    Set<Integer> deleted = new HashSet<>();
+    for (int i = segmentSizes[0]; i < vectors.size(); i++) {
+      if (random().nextInt(100) < 20) {
+        deleted.add(i);
+      }
+    }
+    try (Directory dir = newDirectory()) {
+      buildMergeIndex(dir, vectors, segmentSizes, deleted);
+      try (DirectoryReader reader = DirectoryReader.open(dir)) {
+        OnHeapHnswGraph serial = merge(reader, vectors, 0).graph;
+        OnHeapHnswGraph concurrent = merge(reader, vectors, 1).graph;
+        assertEquals(serial.numLevels(), concurrent.numLevels());
+        assertEquals(serial.entryNode(), concurrent.entryNode());
+        for (int level = 0; level < serial.numLevels(); level++) {
+          assertEquals(neighborsByNode(serial, level), neighborsByNode(concurrent, level));
+        }
+      }
+    }
+  }
+
+  /**
    * Asserts that the recall of {@code actual} is not much worse than the one of {@code expected}.
    */
   private void assertRecallComparable(MergeResult<T> expected, MergeResult<T> actual)

@@ -36,9 +36,9 @@ import org.apache.lucene.util.IORunnable;
  * <p>The algorithm is based on the following steps:
  *
  * <ul>
- *   <li>Get all graphs that don't have deletions and sort them by size desc.
- *   <li>Copy the largest graph to the new graph (gL).
- *   <li>For each remaining small graph (gS):
+ *   <li>Get all graphs with few enough deletions, the largest one first.
+ *   <li>Copy the largest graph to the new graph (gL), repairing it if it has deletions.
+ *   <li>For each remaining small graph (gS), without its deleted nodes (see {@link LiveHnswGraph}):
  *       <ul>
  *         <li>Find the nodes that best cover gS: join set `j`. These nodes will be inserted into gL
  *             as usual: by searching gL to find the best candidates `w` to which connect the nodes.
@@ -53,8 +53,8 @@ import org.apache.lucene.util.IORunnable;
  *       </ul>
  * </ul>
  *
- * <p>We expect the size of join set `j` to be small, around 1/5 to 1/2 of the size of gS. For the
- * rest of the nodes in gS, we expect savings by performing lighter searches in gL.
+ * <p>The join set `j` only needs every other node of gS to have two of its neighbors in it, so it
+ * is small. The rest of the nodes in gS are inserted with lighter searches in gL.
  *
  * @lucene.experimental
  */
@@ -192,7 +192,9 @@ public final class MergingHnswGraphBuilder extends HnswGraphBuilder {
   }
 
   /** Merge the smaller graph into the current larger graph. */
-  private void updateGraph(HnswGraph gS, int[] ordMapS) throws IOException {
+  private void updateGraph(HnswGraph graph, int[] ordMapS) throws IOException {
+    // without its deleted nodes, if it has some
+    HnswGraph gS = LiveHnswGraph.wrap(graph, ordMapS);
     int size = gS.size();
     IntHashSet j = UpdateGraphsUtils.computeJoinSet(gS);
 
@@ -201,6 +203,9 @@ public final class MergingHnswGraphBuilder extends HnswGraphBuilder {
     int[] nodes = j.toArray();
     Arrays.sort(nodes);
     for (int node : nodes) {
+      if (ordMapS[node] == -1) {
+        continue; // deleted
+      }
       addGraphNode(ordMapS[node]);
     }
 
@@ -208,7 +213,7 @@ public final class MergingHnswGraphBuilder extends HnswGraphBuilder {
     // search level 0 of gL from the node's neighbours in gS that are already in gL
     IntHashSet eps = new IntHashSet();
     for (int u = 0; u < size; u++) {
-      if (j.contains(u)) {
+      if (j.contains(u) || ordMapS[u] == -1) {
         continue;
       }
       eps.clear();

@@ -103,8 +103,9 @@ public class IncrementalHnswGraphMerger implements HnswGraphMerger {
   }
 
   /**
-   * Adds a reader to the graph merger if it meets the following criteria: 1. does not contain any
-   * deleted vector 2. is a HnswGraphProvider
+   * Adds a reader to the graph merger. Its graph is reused if the reader is a HnswGraphProvider and
+   * at most {@link #DELETE_PCT_THRESHOLD} percent of its vectors are deleted: the largest such
+   * graph is copied into the merged graph, and the others are joined into it.
    */
   @Override
   public IncrementalHnswGraphMerger addReader(
@@ -138,8 +139,9 @@ public class IncrementalHnswGraphMerger implements HnswGraphMerger {
       largestGraphReader = graphReader;
     }
 
-    // if graph has no deletes
-    if (candidateVectorCount == graphSize) {
+    // join the graph if it has few enough deletions: its deleted nodes are skipped through their
+    // live neighbors, see LiveHnswGraph. The vectors of other graphs are inserted from scratch.
+    if (candidateVectorCount > 0 && deletePct <= DELETE_PCT_THRESHOLD) {
       graphReaders.add(graphReader);
     }
 
@@ -177,19 +179,17 @@ public class IncrementalHnswGraphMerger implements HnswGraphMerger {
   }
 
   /**
-   * Orders {@link #graphReaders} so that {@link #largestGraphReader} comes first, adding it if it
-   * has deletions, and returns the graphs of the readers in that order. Must be called at most
-   * once, and only when {@link #largestGraphReader} is not null.
+   * Orders {@link #graphReaders} so that {@link #largestGraphReader} comes first, followed by the
+   * other graphs by decreasing number of live vectors, and returns the graphs of the readers in
+   * that order. Must be called at most once, and only when {@link #largestGraphReader} is not null.
    *
    * @return the graphs to merge, starting with the graph to initialize the merged graph from
    * @throws IOException If an error occurs while reading a graph
    */
   protected final HnswGraph[] orderGraphReaders() throws IOException {
-    if (!graphReaders.contains(largestGraphReader)) {
-      graphReaders.addFirst(largestGraphReader);
-    } else {
-      graphReaders.sort(Comparator.comparingInt(GraphReader::graphSize).reversed());
-    }
+    graphReaders.remove(largestGraphReader);
+    graphReaders.sort(Comparator.comparingInt(GraphReader::liveVectorCount).reversed());
+    graphReaders.addFirst(largestGraphReader);
     HnswGraph[] graphs = new HnswGraph[graphReaders.size()];
     for (int i = 0; i < graphReaders.size(); i++) {
       HnswGraph graph = ((HnswGraphProvider) graphReaders.get(i).reader).getGraph(fieldInfo.name);
