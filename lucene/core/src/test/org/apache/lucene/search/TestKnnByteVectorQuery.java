@@ -17,10 +17,13 @@
 package org.apache.lucene.search;
 
 import java.io.IOException;
+import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.KnnByteVectorField;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexReader;
+import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.QueryTimeout;
 import org.apache.lucene.index.Term;
@@ -77,6 +80,46 @@ public class TestKnnByteVectorQuery extends BaseKnnVectorQueryTestCase {
       bytes[i] = (byte) query[i];
     }
     return bytes;
+  }
+
+  /**
+   * Byte dot-product scores depend on the vectors' norm and cannot be mapped back to distances, so
+   * adaptive beam search must behave exactly like default search for them.
+   */
+  public void testAdaptiveBeamFallsBackForByteDotProduct() throws IOException {
+    int numDocs = atLeast(1000);
+    int dim = 8;
+    try (Directory d = newDirectory()) {
+      try (IndexWriter w = new IndexWriter(d, new IndexWriterConfig())) {
+        for (int i = 0; i < numDocs; i++) {
+          Document doc = new Document();
+          doc.add(
+              new KnnByteVectorField(
+                  "field",
+                  TestVectorUtil.randomVectorBytes(dim),
+                  VectorSimilarityFunction.DOT_PRODUCT));
+          w.addDocument(doc);
+        }
+        w.forceMerge(1);
+      }
+      try (IndexReader reader = DirectoryReader.open(d)) {
+        IndexSearcher searcher = new IndexSearcher(reader);
+        for (int q = 0; q < 10; q++) {
+          byte[] target = TestVectorUtil.randomVectorBytes(dim);
+          TopDocs expected = searcher.search(new KnnByteVectorQuery("field", target, 10), 10);
+          TopDocs actual =
+              searcher.search(
+                  new KnnByteVectorQuery(
+                      "field", target, 10, null, new KnnSearchStrategy.AdaptiveBeam(1f)),
+                  10);
+          assertEquals(expected.scoreDocs.length, actual.scoreDocs.length);
+          for (int i = 0; i < expected.scoreDocs.length; i++) {
+            assertEquals(expected.scoreDocs[i].doc, actual.scoreDocs[i].doc);
+            assertEquals(expected.scoreDocs[i].score, actual.scoreDocs[i].score, 0f);
+          }
+        }
+      }
+    }
   }
 
   public void testToString() throws IOException {

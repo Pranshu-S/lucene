@@ -20,6 +20,7 @@ package org.apache.lucene.util.hnsw;
 import static org.apache.lucene.search.DocIdSetIterator.NO_MORE_DOCS;
 
 import java.io.IOException;
+import org.apache.lucene.index.VectorSimilarityFunction;
 import org.apache.lucene.search.KnnCollector;
 import org.apache.lucene.search.TopKnnCollector;
 import org.apache.lucene.search.knn.KnnSearchStrategy;
@@ -41,6 +42,13 @@ public class HnswGraphSearcher extends AbstractHnswGraphSearcher {
 
   protected int[] bulkNodes = null;
   protected float[] bulkScores = null;
+
+  /**
+   * When non-null, the search uses the distance adaptive termination condition of Adaptive Beam
+   * Search instead of the conventional beam-search stopping rule. See {@link
+   * org.apache.lucene.search.knn.KnnSearchStrategy.AdaptiveBeam}.
+   */
+  AdaptiveBeamBound adaptiveBound = null;
 
   /**
    * HNSW search is roughly logarithmic. This doesn't take maxConn into account, but it is a pretty
@@ -103,6 +111,11 @@ public class HnswGraphSearcher extends AbstractHnswGraphSearcher {
    * directly provided via the knnCollector, then the search will be initialized at those points.
    * Otherwise, the search will discover the best entry point per the normal HNSW search algorithm.
    *
+   * <p>Since the similarity function is not known, a {@link
+   * org.apache.lucene.search.knn.KnnSearchStrategy.AdaptiveBeam} strategy falls back to
+   * conventional beam search. Use {@link #search(RandomVectorScorer, KnnCollector, HnswGraph, Bits,
+   * int, VectorSimilarityFunction)} to enable it.
+   *
    * @param scorer the scorer to compare the query with the nodes
    * @param knnCollector a hnsw knn collector of top knn results to be returned
    * @param graph the graph values. May represent the entire graph, or a level in a hierarchical
@@ -117,6 +130,34 @@ public class HnswGraphSearcher extends AbstractHnswGraphSearcher {
       HnswGraph graph,
       Bits acceptOrds,
       int filteredDocCount)
+      throws IOException {
+    search(scorer, knnCollector, graph, acceptOrds, filteredDocCount, null);
+  }
+
+  /**
+   * Searches the HNSW graph for the nearest neighbors of a query vector. If entry points are
+   * directly provided via the knnCollector, then the search will be initialized at those points.
+   * Otherwise, the search will discover the best entry point per the normal HNSW search algorithm.
+   *
+   * @param scorer the scorer to compare the query with the nodes
+   * @param knnCollector a hnsw knn collector of top knn results to be returned
+   * @param graph the graph values. May represent the entire graph, or a level in a hierarchical
+   *     graph.
+   * @param acceptOrds {@link Bits} that represents the allowed document ordinals to match, or
+   *     {@code null} if they are all allowed to match.
+   * @param filteredDocCount the number of docs that pass the filter
+   * @param similarityFunction the similarity function the scorer's scores are derived from, used to
+   *     map scores back to distances for {@link
+   *     org.apache.lucene.search.knn.KnnSearchStrategy.AdaptiveBeam}. May be {@code null}, in which
+   *     case conventional beam search is used.
+   */
+  public static void search(
+      RandomVectorScorer scorer,
+      KnnCollector knnCollector,
+      HnswGraph graph,
+      Bits acceptOrds,
+      int filteredDocCount,
+      VectorSimilarityFunction similarityFunction)
       throws IOException {
     assert filteredDocCount >= 0 && filteredDocCount <= graph.size();
     KnnSearchStrategy.Hnsw hnswStrategy;
@@ -138,10 +179,12 @@ public class HnswGraphSearcher extends AbstractHnswGraphSearcher {
       innerSearcher =
           FilteredHnswGraphSearcher.create(knnCollector.k(), graph, filteredDocCount, acceptOrds);
     } else {
-      innerSearcher =
+      HnswGraphSearcher searcher =
           new HnswGraphSearcher(
               new NeighborQueue(knnCollector.k(), true),
               createVisitedSet(knnCollector.k(), getGraphSize(graph)));
+      searcher.adaptiveBound = AdaptiveBeamBound.create(hnswStrategy, similarityFunction);
+      innerSearcher = searcher;
     }
     // Then, check if we the search strategy is seeded
     final AbstractHnswGraphSearcher graphSearcher;
@@ -295,7 +338,9 @@ public class HnswGraphSearcher extends AbstractHnswGraphSearcher {
 
     // A bound that holds the minimum similarity to the query vector that a candidate vector must
     // have to be considered.
-    float minAcceptedSimilarity = Math.nextUp(results.minCompetitiveSimilarity());
+    // With adaptive termination this is the score of the (1 + gamma) * d_k radius instead.
+    AdaptiveBeamBound bound = adaptiveBound;
+    float minAcceptedSimilarity = minAcceptedSimilarity(results, bound);
     // We should allow exploring equivalent minAcceptedSimilarity values at least once
     boolean shouldExploreMinSim = true;
     while (candidates.size() > 0 && results.earlyTerminated() == false) {
@@ -332,9 +377,13 @@ public class HnswGraphSearcher extends AbstractHnswGraphSearcher {
 
       numNodes = (int) Math.min(numNodes, results.visitLimit() - results.visitedCount());
       results.incVisitedCount(numNodes);
+      if (bound != null && results.visitedCount() >= bound.maxVisits) {
+        // out of adaptive budget: finish with the conventional stopping rule
+        bound = null;
+        minAcceptedSimilarity = minAcceptedSimilarity(results, null);
+      }
       if (numNodes > 0
-          && scorer.bulkScore(bulkNodes, bulkScores, numNodes)
-              > results.minCompetitiveSimilarity()) {
+          && scorer.bulkScore(bulkNodes, bulkScores, numNodes) >= minAcceptedSimilarity) {
         for (int i = 0; i < numNodes; i++) {
           int node = bulkNodes[i];
           float score = bulkScores[i];
@@ -343,7 +392,7 @@ public class HnswGraphSearcher extends AbstractHnswGraphSearcher {
             if (acceptOrds == null || acceptOrds.get(node)) {
               if (results.collect(node, score)) {
                 float oldMinAcceptedSimilarity = minAcceptedSimilarity;
-                minAcceptedSimilarity = Math.nextUp(results.minCompetitiveSimilarity());
+                minAcceptedSimilarity = minAcceptedSimilarity(results, bound);
                 if (minAcceptedSimilarity > oldMinAcceptedSimilarity) {
                   // we adjusted our minAcceptedSimilarity, so we should explore the next equivalent
                   // if necessary
@@ -358,6 +407,19 @@ public class HnswGraphSearcher extends AbstractHnswGraphSearcher {
         results.getSearchStrategy().nextVectorsBlock();
       }
     }
+  }
+
+  /**
+   * The (exclusive) score bound a candidate must reach to be enqueued and expanded. For
+   * conventional beam search this is the score of the k-th best result; for adaptive beam search it
+   * is the score of a node {@code (1 + gamma)} times as far as the k-th best result.
+   */
+  private static float minAcceptedSimilarity(KnnCollector results, AdaptiveBeamBound bound) {
+    float minCompetitive = results.minCompetitiveSimilarity();
+    if (bound != null) {
+      minCompetitive = bound.minScore(minCompetitive);
+    }
+    return Math.nextUp(minCompetitive);
   }
 
   private void prepareScratchState(int capacity, int bulkScoreSize) {

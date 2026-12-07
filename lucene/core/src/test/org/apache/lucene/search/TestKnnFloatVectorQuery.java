@@ -20,11 +20,15 @@ import static com.carrotsearch.randomizedtesting.RandomizedTest.randomFloat;
 import static org.apache.lucene.index.VectorSimilarityFunction.DOT_PRODUCT;
 import static org.apache.lucene.search.DocIdSetIterator.NO_MORE_DOCS;
 
+import com.carrotsearch.randomizedtesting.generators.RandomPicks;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.KnnFloatVectorField;
@@ -34,6 +38,7 @@ import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.QueryTimeout;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.index.VectorSimilarityFunction;
@@ -42,6 +47,7 @@ import org.apache.lucene.search.knn.KnnSearchStrategy;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.index.RandomIndexWriter;
 import org.apache.lucene.tests.util.LuceneTestCase;
+import org.apache.lucene.util.NamedThreadFactory;
 import org.apache.lucene.util.TestVectorUtil;
 import org.apache.lucene.util.VectorUtil;
 
@@ -77,6 +83,179 @@ public class TestKnnFloatVectorQuery extends BaseKnnVectorQueryTestCase {
   @Override
   Field getKnnVectorField(String name, float[] vector) {
     return new KnnFloatVectorField(name, vector);
+  }
+
+  public void testAdaptiveBeamSearch() throws IOException {
+    int numDocs = atLeast(2000);
+    int dim = 16;
+    int k = 10;
+    VectorSimilarityFunction similarity =
+        RandomPicks.randomFrom(
+            random(),
+            new VectorSimilarityFunction[] {
+              VectorSimilarityFunction.EUCLIDEAN, VectorSimilarityFunction.DOT_PRODUCT
+            });
+    float[][] vectors = new float[numDocs][];
+    try (Directory d = newDirectory()) {
+      try (IndexWriter w = new IndexWriter(d, new IndexWriterConfig())) {
+        for (int i = 0; i < numDocs; i++) {
+          vectors[i] = VectorUtil.l2normalize(TestVectorUtil.randomVector(dim));
+          Document doc = new Document();
+          doc.add(new KnnFloatVectorField("field", vectors[i], similarity));
+          w.addDocument(doc);
+        }
+        w.forceMerge(1);
+      }
+      try (IndexReader reader = DirectoryReader.open(d)) {
+        IndexSearcher searcher = new IndexSearcher(reader);
+        int defaultMatches = 0;
+        int adaptiveMatches = 0;
+        for (int q = 0; q < 20; q++) {
+          float[] target = VectorUtil.l2normalize(TestVectorUtil.randomVector(dim));
+          Integer[] exact = new Integer[numDocs];
+          for (int i = 0; i < numDocs; i++) {
+            exact[i] = i;
+          }
+          Arrays.sort(
+              exact, Comparator.comparingDouble(i -> -similarity.compare(target, vectors[i])));
+          List<Integer> exactTopK = Arrays.asList(exact).subList(0, k);
+
+          TopDocs conventional =
+              searcher.search(
+                  new KnnFloatVectorQuery("field", target, k, null, KnnSearchStrategy.Hnsw.DEFAULT),
+                  k);
+          TopDocs greedy =
+              searcher.search(
+                  new KnnFloatVectorQuery(
+                      "field", target, k, null, new KnnSearchStrategy.AdaptiveBeam(0f)),
+                  k);
+          // gamma = 0 is exactly conventional beam search with a beam of k
+          assertEquals(conventional.scoreDocs.length, greedy.scoreDocs.length);
+          for (int i = 0; i < conventional.scoreDocs.length; i++) {
+            assertEquals(conventional.scoreDocs[i].doc, greedy.scoreDocs[i].doc);
+          }
+
+          TopDocs adaptive =
+              searcher.search(
+                  new KnnFloatVectorQuery(
+                      "field", target, k, null, new KnnSearchStrategy.AdaptiveBeam(1f)),
+                  k);
+          assertEquals(k, adaptive.scoreDocs.length);
+          for (ScoreDoc sd : conventional.scoreDocs) {
+            defaultMatches += exactTopK.contains(sd.doc) ? 1 : 0;
+          }
+          for (ScoreDoc sd : adaptive.scoreDocs) {
+            adaptiveMatches += exactTopK.contains(sd.doc) ? 1 : 0;
+          }
+        }
+        // a wider radius explores a superset of the nodes conventional search explores
+        assertTrue(
+            "adaptive=" + adaptiveMatches + " default=" + defaultMatches,
+            adaptiveMatches >= defaultMatches);
+      }
+    }
+  }
+
+  /**
+   * Each segment is searched adaptively on its own. The search must be deterministic under
+   * concurrent segment search, honor filters, and be about as accurate as default search.
+   */
+  public void testAdaptiveBeamSearchMultiSegment() throws Exception {
+    int numDocs = atLeast(3000);
+    int dim = 16;
+    int k = 10;
+    VectorSimilarityFunction similarity =
+        RandomPicks.randomFrom(
+            random(),
+            new VectorSimilarityFunction[] {
+              VectorSimilarityFunction.EUCLIDEAN, VectorSimilarityFunction.DOT_PRODUCT
+            });
+    float[][] vectors = new float[numDocs][];
+    ExecutorService executor =
+        Executors.newFixedThreadPool(4, new NamedThreadFactory("TestAdaptiveBeamMultiSegment"));
+    try (Directory d = newDirectory()) {
+      try (IndexWriter w =
+          new IndexWriter(d, new IndexWriterConfig().setMergePolicy(NoMergePolicy.INSTANCE))) {
+        // one large segment and several small ones
+        int large = numDocs / 2;
+        int flushEvery = Math.max(k + 1, (numDocs - large) / (3 + random().nextInt(5)));
+        for (int i = 0; i < numDocs; i++) {
+          vectors[i] = VectorUtil.l2normalize(TestVectorUtil.randomVector(dim));
+          Document doc = new Document();
+          doc.add(new KnnFloatVectorField("field", vectors[i], similarity));
+          doc.add(new StringField("id", Integer.toString(i), Field.Store.NO));
+          doc.add(new StringField("parity", i % 3 == 0 ? "a" : "b", Field.Store.NO));
+          w.addDocument(doc);
+          if (i == large || (i > large && (i - large) % flushEvery == 0)) {
+            w.flush();
+          }
+        }
+      }
+      try (IndexReader reader = DirectoryReader.open(d)) {
+        assertTrue(reader.leaves().size() > 1);
+        IndexSearcher sequential = new IndexSearcher(reader);
+        IndexSearcher concurrent = new IndexSearcher(reader, executor);
+        int defaultMatches = 0;
+        int adaptiveMatches = 0;
+        for (int q = 0; q < 20; q++) {
+          float[] target = VectorUtil.l2normalize(TestVectorUtil.randomVector(dim));
+          Query filter = random().nextBoolean() ? null : new TermQuery(new Term("parity", "a"));
+          KnnSearchStrategy strategy = new KnnSearchStrategy.AdaptiveBeam(0.5f);
+          TopDocs adaptive =
+              sequential.search(new KnnFloatVectorQuery("field", target, k, filter, strategy), k);
+          TopDocs again =
+              concurrent.search(new KnnFloatVectorQuery("field", target, k, filter, strategy), k);
+          assertEquals(adaptive.scoreDocs.length, again.scoreDocs.length);
+          for (int i = 0; i < adaptive.scoreDocs.length; i++) {
+            assertEquals(adaptive.scoreDocs[i].doc, again.scoreDocs[i].doc);
+            assertEquals(adaptive.scoreDocs[i].score, again.scoreDocs[i].score, 0f);
+          }
+          assertEquals(k, adaptive.scoreDocs.length);
+          TopDocs conventional =
+              sequential.search(new KnnFloatVectorQuery("field", target, k, filter), k);
+
+          List<Integer> exactTopK = exactTopK(reader, vectors, target, similarity, filter, k);
+          for (ScoreDoc sd : adaptive.scoreDocs) {
+            int id = idOf(reader, sd.doc);
+            assertTrue(filter == null || id % 3 == 0);
+            adaptiveMatches += exactTopK.contains(id) ? 1 : 0;
+          }
+          for (ScoreDoc sd : conventional.scoreDocs) {
+            defaultMatches += exactTopK.contains(idOf(reader, sd.doc)) ? 1 : 0;
+          }
+        }
+        // per-segment k and re-entry differ between the two, so neither result set contains the
+        // other; adaptive search must still be about as accurate
+        assertTrue(
+            "adaptive=" + adaptiveMatches + " default=" + defaultMatches,
+            adaptiveMatches >= defaultMatches * 0.95);
+      }
+    } finally {
+      executor.shutdown();
+      assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
+    }
+  }
+
+  private static List<Integer> exactTopK(
+      IndexReader reader,
+      float[][] vectors,
+      float[] target,
+      VectorSimilarityFunction similarity,
+      Query filter,
+      int k) {
+    List<Integer> ids = new ArrayList<>();
+    for (int i = 0; i < vectors.length; i++) {
+      if (filter == null || i % 3 == 0) {
+        ids.add(i);
+      }
+    }
+    ids.sort(Comparator.comparingDouble(i -> -similarity.compare(target, vectors[i])));
+    return ids.subList(0, k);
+  }
+
+  /** Doc ids follow insertion order: no merges, no deletes. */
+  private static int idOf(IndexReader reader, int doc) {
+    return doc;
   }
 
   public void testToString() throws IOException {

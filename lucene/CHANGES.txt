@@ -228,6 +228,12 @@ API Changes
 
 New Features
 ---------------------
+* GITHUB#xxxxx: Add KnnSearchStrategy.AdaptiveBeam, which replaces the conventional HNSW beam-search
+  stopping rule with the distance adaptive termination condition of Adaptive Beam Search
+  (https://arxiv.org/abs/2505.15636): stop once the nearest unexpanded candidate is (1 + gamma) times
+  farther than the k-th best result. An optional maxAdaptiveVisits caps the extra work spent on
+  hard queries. (Pranshu Shukla)
+
 * GITHUB#16571: A merge can write more than one segment. A merge policy returns document ranges
   from MergePolicy.OneMerge#getDocRangePartitions and the merge writes one output segment per
   range. (Jim Ferenczi)

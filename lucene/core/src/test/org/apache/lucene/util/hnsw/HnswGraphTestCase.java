@@ -1073,6 +1073,120 @@ abstract class HnswGraphTestCase<T> extends LuceneTestCase {
         actual);
   }
 
+  /**
+   * Adaptive beam search with gamma = 0 is exactly conventional greedy search, and a larger gamma
+   * explores a superset of the nodes a smaller one does, so cost and recall grow with gamma. A
+   * visit cap sits between the two.
+   */
+  public void testAdaptiveBeamSearch() throws IOException {
+    int size = atLeast(1000);
+    int dim = atLeast(8);
+    int topK = 10;
+    KnnVectorValues vectors = vectorValues(size, dim);
+    RandomVectorScorerSupplier scorerSupplier = buildScorerSupplier(vectors);
+    OnHeapHnswGraph hnsw =
+        HnswGraphBuilder.create(scorerSupplier, 8, 20, random().nextLong()).build(vectors.size());
+    float[] gammas = {0f, 0.1f, 0.5f, 2f};
+    long[] visited = new long[gammas.length];
+    int[] matches = new int[gammas.length];
+    long conventionalVisited = 0, cappedVisited = 0;
+    int numQueries = 50;
+    for (int q = 0; q < numQueries; q++) {
+      T query = randomVector(dim);
+
+      // exact top k
+      RandomVectorScorer exactScorer = buildScorer(vectors, query);
+      NeighborQueue expected = new NeighborQueue(topK, false);
+      for (int j = 0; j < size; j++) {
+        expected.add(j, exactScorer.score(j));
+        if (expected.size() > topK) {
+          expected.pop();
+        }
+      }
+      int[] expectedNodes = expected.nodes();
+
+      // conventional beam search
+      TopKnnCollector conventional =
+          new TopKnnCollector(topK, Integer.MAX_VALUE, KnnSearchStrategy.Hnsw.DEFAULT);
+      HnswGraphSearcher.search(
+          buildScorer(vectors, query), conventional, hnsw, null, 0, similarityFunction);
+      // topDocs() drains the collector, so only call it once
+      TopDocs conventionalTopDocs = conventional.topDocs();
+
+      // an adaptive strategy without a similarity function falls back to conventional search
+      TopKnnCollector fallback =
+          new TopKnnCollector(topK, Integer.MAX_VALUE, new KnnSearchStrategy.AdaptiveBeam(1f));
+      HnswGraphSearcher.search(buildScorer(vectors, query), fallback, hnsw, null, 0, null);
+      assertEquals(conventional.visitedCount(), fallback.visitedCount());
+      assertSameTopDocs(conventionalTopDocs, fallback.topDocs());
+
+      conventionalVisited += conventional.visitedCount();
+      // a cap of a single visit drops the adaptive radius before the first expansion
+      TopKnnCollector capped1 =
+          new TopKnnCollector(
+              topK, Integer.MAX_VALUE, new KnnSearchStrategy.AdaptiveBeam(2f, 1, 60));
+      HnswGraphSearcher.search(
+          buildScorer(vectors, query), capped1, hnsw, null, 0, similarityFunction);
+      assertEquals(conventional.visitedCount(), capped1.visitedCount());
+      assertSameTopDocs(conventionalTopDocs, capped1.topDocs());
+
+      for (int g = 0; g < gammas.length; g++) {
+        TopKnnCollector adaptive =
+            new TopKnnCollector(
+                topK, Integer.MAX_VALUE, new KnnSearchStrategy.AdaptiveBeam(gammas[g]));
+        HnswGraphSearcher.search(
+            buildScorer(vectors, query), adaptive, hnsw, null, 0, similarityFunction);
+        if (gammas[g] == 2f) {
+          // a cap halfway between conventional and uncapped cost
+          int cap = (int) Math.max(1, (conventional.visitedCount() + adaptive.visitedCount()) / 2);
+          TopKnnCollector capped =
+              new TopKnnCollector(
+                  topK, Integer.MAX_VALUE, new KnnSearchStrategy.AdaptiveBeam(2f, cap, 60));
+          HnswGraphSearcher.search(
+              buildScorer(vectors, query), capped, hnsw, null, 0, similarityFunction);
+          cappedVisited += capped.visitedCount();
+        }
+        TopDocs topDocs = adaptive.topDocs();
+        if (gammas[g] == 0f) {
+          assertEquals(conventional.visitedCount(), adaptive.visitedCount());
+          assertSameTopDocs(conventionalTopDocs, topDocs);
+        }
+        visited[g] += adaptive.visitedCount();
+        int[] actual = new int[topDocs.scoreDocs.length];
+        for (int j = 0; j < actual.length; j++) {
+          actual[j] = topDocs.scoreDocs[j].doc;
+        }
+        matches[g] += computeOverlap(actual, expectedNodes);
+      }
+    }
+    for (int g = 1; g < gammas.length; g++) {
+      assertTrue(
+          "visited " + Arrays.toString(visited) + " should grow with gamma",
+          visited[g] >= visited[g - 1]);
+      assertTrue(
+          "matches " + Arrays.toString(matches) + " should grow with gamma",
+          matches[g] >= matches[g - 1]);
+    }
+    assertTrue("visited " + Arrays.toString(visited), visited[gammas.length - 1] > visited[0]);
+    String msg =
+        "conventional="
+            + conventionalVisited
+            + " capped="
+            + cappedVisited
+            + " uncapped="
+            + visited[3];
+    assertTrue(msg, cappedVisited >= conventionalVisited);
+    assertTrue(msg, cappedVisited <= visited[3]);
+  }
+
+  private static void assertSameTopDocs(TopDocs expected, TopDocs actual) {
+    assertEquals(expected.scoreDocs.length, actual.scoreDocs.length);
+    for (int i = 0; i < expected.scoreDocs.length; i++) {
+      assertEquals(expected.scoreDocs[i].doc, actual.scoreDocs[i].doc);
+      assertEquals(expected.scoreDocs[i].score, actual.scoreDocs[i].score, 0f);
+    }
+  }
+
   @SuppressWarnings("unchecked")
   public void testRandom() throws IOException {
     int size = atLeast(100);

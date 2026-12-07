@@ -325,7 +325,8 @@ public final class Lucene99HnswVectorsReader extends KnnVectorsReader
         fieldEntry,
         knnCollector,
         acceptDocs,
-        () -> flatVectorsReader.getRandomVectorScorer(field, target));
+        () -> flatVectorsReader.getRandomVectorScorer(field, target),
+        fieldEntry.similarityFunction());
   }
 
   @Override
@@ -336,7 +337,12 @@ public final class Lucene99HnswVectorsReader extends KnnVectorsReader
         fieldEntry,
         knnCollector,
         acceptDocs,
-        () -> flatVectorsReader.getRandomVectorScorer(field, target));
+        () -> flatVectorsReader.getRandomVectorScorer(field, target),
+        // Byte dot-product scores depend on the vectors' norm, so they cannot be mapped back to
+        // distances: adaptive beam search falls back to conventional search for them.
+        fieldEntry.similarityFunction() == VectorSimilarityFunction.DOT_PRODUCT
+            ? null
+            : fieldEntry.similarityFunction());
   }
 
   @Override
@@ -347,14 +353,16 @@ public final class Lucene99HnswVectorsReader extends KnnVectorsReader
         fieldEntry,
         knnCollector,
         acceptDocs,
-        () -> flatVectorsReader.getRandomVectorScorer(field, target));
+        () -> flatVectorsReader.getRandomVectorScorer(field, target),
+        fieldEntry.similarityFunction());
   }
 
   private void search(
       FieldEntry fieldEntry,
       KnnCollector knnCollector,
       AcceptDocs acceptDocs,
-      IOSupplier<RandomVectorScorer> scorerSupplier)
+      IOSupplier<RandomVectorScorer> scorerSupplier,
+      VectorSimilarityFunction scoreToDistance)
       throws IOException {
     if (fieldEntry.size() == 0 || knnCollector.k() == 0) {
       return;
@@ -378,7 +386,7 @@ public final class Lucene99HnswVectorsReader extends KnnVectorsReader
     }
     if (doHnsw) {
       HnswGraphSearcher.search(
-          scorer, collector, getGraph(fieldEntry), acceptedOrds, filteredDocCount);
+          scorer, collector, getGraph(fieldEntry), acceptedOrds, filteredDocCount, scoreToDistance);
     } else {
       // if k is larger than the number of vectors we expect to visit in an HNSW search,
       // we can just iterate over all vectors and collect them.
